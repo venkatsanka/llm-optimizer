@@ -10,6 +10,10 @@ Saves 100% of API cost on slight phrasing variations:
 No external dependencies — uses pure Python TF-IDF + cosine similarity.
 For higher accuracy at scale, swap the backend for FastEmbed or FAISS.
 
+Only the text of the last message is compared fuzzily. The system prompt,
+earlier messages and non-text content (e.g. images) must match exactly, so
+long shared context cannot make two different questions look similar.
+
 Usage:
     from llm_optimizer import OptimizedClient
 
@@ -30,6 +34,8 @@ Usage:
     # {"hits": 1, "misses": 1, "hit_rate_pct": 50.0, "cost_saved_usd": 0.000012}
 """
 
+import hashlib
+import json
 import math
 import re
 import time
@@ -48,6 +54,7 @@ class SemanticCacheEntry:
     original_cost: float
     cached_at: float
     tfidf_vector: dict  # term → tfidf score
+    scope: str = ""  # hash of everything that must match exactly
 
 
 # Common English stopwords — excluded from TF-IDF
@@ -107,23 +114,33 @@ def _cosine_similarity(v1: dict[str, float], v2: dict[str, float]) -> float:
     return min(1.0, dot)  # cap at 1.0 due to float precision
 
 
-def _extract_prompt_text(messages: list[dict], system: Optional[str | list] = None) -> str:
-    """Extract all text from messages and system for semantic comparison."""
-    parts = []
-    if system:
-        if isinstance(system, str):
-            parts.append(system)
-        elif isinstance(system, list):
-            parts.extend(b.get("text", "") for b in system if isinstance(b, dict))
+def _is_text_block(block) -> bool:
+    return isinstance(block, dict) and block.get("type") == "text"
 
-    for msg in messages:
+
+def _make_scope(messages: list[dict], system: Optional[str | list] = None) -> str:
+    """Hash the parts of a request that must match exactly for a cache hit."""
+    last_content = messages[-1].get("content", "") if messages else ""
+    non_text = (
+        [b for b in last_content if not _is_text_block(b)]
+        if isinstance(last_content, list) else []
+    )
+    payload = {"system": system or None, "context": messages[:-1], "non_text": non_text}
+    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(serialized.encode()).hexdigest()
+
+
+def _extract_prompt_text(messages: list[dict]) -> str:
+    """Extract the last message's text — the part that is compared fuzzily."""
+    parts = []
+    for msg in messages[-1:]:
         content = msg.get("content", "")
         if isinstance(content, str):
             parts.append(content)
         elif isinstance(content, list):
             parts.extend(
                 b.get("text", "") for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
+                if _is_text_block(b)
             )
     return " ".join(parts)
 
@@ -173,7 +190,8 @@ class SemanticCache:
         Find a semantically similar cached response.
         Returns None on miss. On hit, returns the cached entry.
         """
-        prompt_text = _extract_prompt_text(messages, system)
+        prompt_text = _extract_prompt_text(messages)
+        scope = _make_scope(messages, system)
         with self._lock:
             self._evict_expired()
             if not self._entries:
@@ -185,6 +203,8 @@ class SemanticCache:
             best_entry = None
 
             for entry in self._entries:
+                if entry.scope != scope:
+                    continue
                 score = _cosine_similarity(query_vec, entry.tfidf_vector)
                 if score > best_score:
                     best_score = score
@@ -209,7 +229,8 @@ class SemanticCache:
         system: Optional[str | list] = None,
     ):
         """Store a response in the semantic cache."""
-        prompt_text = _extract_prompt_text(messages, system)
+        prompt_text = _extract_prompt_text(messages)
+        scope = _make_scope(messages, system)
         with self._lock:
             self._evict_expired()
 
@@ -236,6 +257,7 @@ class SemanticCache:
                 original_cost=original_cost,
                 cached_at=time.time(),
                 tfidf_vector=tfidf_vec,
+                scope=scope,
             )
 
             self._entries.append(entry)

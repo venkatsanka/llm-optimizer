@@ -17,6 +17,7 @@ All failure modes are documented in the LIMITATIONS section of the README.
 
 import time
 import warnings
+from dataclasses import replace
 from typing import Any, Optional
 
 from .models import ModelConfig, Provider, TaskComplexity, MODELS, TIER_DEFAULTS
@@ -263,27 +264,30 @@ class OptimizedClient:
             messages, system, _pii_session = self.pii_masker.mask_messages(messages, system)
             optimizations.append("pii_masking")
 
+        # Caches see the masked request plus its documents, before any optimization
+        _cache_messages = self._cache_identity(messages, documents)
+
         # Semantic cache check
         if self.semantic_cache:
-            _sem_hit = self.semantic_cache.get(messages, system)
+            _sem_hit = self.semantic_cache.get(_cache_messages, system)
             if _sem_hit:
                 optimizations.append("semantic_cache_hit")
-                return _sem_hit  # return cached entry directly
+                return self._restore_cached_pii(_sem_hit, _pii_session)
 
         # Cross-provider cache check
         _cp_key = None
         if self.cross_provider_cache:
-            _cp_key = self.cross_provider_cache.make_key(messages, system)
+            _cp_key = self.cross_provider_cache.make_key(_cache_messages, system)
             _cp_hit = self.cross_provider_cache.get(_cp_key)
             if _cp_hit:
                 optimizations.append("cross_provider_cache_hit")
-                return _cp_hit
+                return self._restore_cached_pii(_cp_hit, _pii_session)
 
         # Output cache check — return cached response at zero cost
         if self.output_cache:
             _cache_key = self._cache_key_fn(
                 model_id=model or "auto",
-                messages=messages,
+                messages=_cache_messages,
                 system=system,
                 temperature=temperature,
             )
@@ -302,7 +306,7 @@ class OptimizedClient:
                         tokens_saved=_cached.input_tokens + _cached.output_tokens,
                         cost_saved=_cached.original_cost,
                     )
-                return _cached
+                return self._restore_cached_pii(_cached, _pii_session)
         else:
             _cache_key = None
 
@@ -369,16 +373,15 @@ class OptimizedClient:
                     optimizations.append("output_correction")
                     _response_text = _corrected
 
-            # PII restore in response
-            if self.pii_masker and _pii_session and self._pii_restore and _response_text:
-                _response_text = self.pii_masker.restore_response(_response_text, _pii_session)
+            # Caches store the masked text: another caller may match this entry,
+            # so PII is restored per caller on a hit (see _restore_cached_pii).
 
             # Store in semantic cache
             if self.semantic_cache and response:
                 _model_obj = MODELS.get(model_key)
                 _cost = _model_obj.estimate_cost(inp, out) if _model_obj else 0.0
                 self.semantic_cache.set(
-                    messages=messages,
+                    messages=_cache_messages,
                     response_text=_response_text,
                     model=model_key,
                     input_tokens=inp,
@@ -476,27 +479,30 @@ class OptimizedClient:
             messages, system, _pii_session = self.pii_masker.mask_messages(messages, system)
             optimizations.append("pii_masking")
 
+        # Caches see the masked request plus its documents, before any optimization
+        _cache_messages = self._cache_identity(messages, documents)
+
         # Semantic cache check
         if self.semantic_cache:
-            _sem_hit = self.semantic_cache.get(messages, system)
+            _sem_hit = self.semantic_cache.get(_cache_messages, system)
             if _sem_hit:
                 optimizations.append("semantic_cache_hit")
-                return _sem_hit  # return cached entry directly
+                return self._restore_cached_pii(_sem_hit, _pii_session)
 
         # Cross-provider cache check
         _cp_key = None
         if self.cross_provider_cache:
-            _cp_key = self.cross_provider_cache.make_key(messages, system)
+            _cp_key = self.cross_provider_cache.make_key(_cache_messages, system)
             _cp_hit = self.cross_provider_cache.get(_cp_key)
             if _cp_hit:
                 optimizations.append("cross_provider_cache_hit")
-                return _cp_hit
+                return self._restore_cached_pii(_cp_hit, _pii_session)
 
         # Output cache check — return cached response at zero cost
         if self.output_cache:
             _cache_key = self._cache_key_fn(
                 model_id=model or "auto",
-                messages=messages,
+                messages=_cache_messages,
                 system=system,
                 temperature=temperature,
             )
@@ -515,7 +521,7 @@ class OptimizedClient:
                         tokens_saved=_cached.input_tokens + _cached.output_tokens,
                         cost_saved=_cached.original_cost,
                     )
-                return _cached
+                return self._restore_cached_pii(_cached, _pii_session)
         else:
             _cache_key = None
 
@@ -726,6 +732,24 @@ class OptimizedClient:
         """Clear all output cache entries."""
         if self.output_cache:
             self.output_cache.clear()
+
+    @staticmethod
+    def _cache_identity(messages: list[dict], documents: Optional[list[str]]) -> list[dict]:
+        """
+        Messages as seen by the caches. Documents are passed separately from
+        messages but change the answer, so they are added as a leading entry.
+        """
+        if not documents:
+            return messages
+        return [{"role": "documents", "content": list(documents)}] + messages
+
+    def _restore_cached_pii(self, hit, pii_session):
+        """Return a copy of a masked cache entry with this caller's own PII restored."""
+        if not (self.pii_masker and pii_session and self._pii_restore):
+            return hit
+        text_field = "content" if isinstance(hit, CachedResponse) else "response_text"
+        restored = self.pii_masker.restore_response(getattr(hit, text_field), pii_session)
+        return replace(hit, **{text_field: restored})
 
     def _apply_pre_optimizations(self, messages, documents, optimizations, tokens_saved):
         if documents and self.compressor:

@@ -339,6 +339,9 @@ print(client.semantic_cache_stats())
 # {"hits": 1, "misses": 1, "hit_rate_pct": 50.0, "cost_saved_usd": 0.000012}
 ```
 
+Only the last message is matched fuzzily; the system prompt, earlier messages, documents
+and images must be identical.
+
 **Threshold guide:** `0.95` = near-identical only. `0.85` = loose paraphrases. Start at `0.92`.
 
 ---
@@ -865,6 +868,14 @@ tests/
 ---
 
 ## Changelog
+
+### Unreleased — Cache safety
+
+- **Fixed:** with PII masking on, the semantic and cross-provider caches could return one caller's personal data to another. All caches now store masked text and restore the current caller's own values on a hit
+- **Fixed:** `documents=` is now part of every cache key, so the same question about a different document is no longer answered from cache
+- **Fixed:** reading an expired entry from the SQLite output cache no longer deadlocks
+- **Changed:** the semantic cache compares only the last message fuzzily. The system prompt, earlier messages and images must match exactly, so expect fewer (but correct) hits
+- **Upgrading:** if you use `documents=` with the SQLite output cache, call `client.clear_cache()` once. Entries written by older versions may hold an answer about a different document
 
 ### v0.4.5 — Packaging and docs cleanup
 

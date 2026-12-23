@@ -145,10 +145,7 @@ class OutputCache:
             if self.backend == "memory":
                 self._cache.pop(cache_key, None)
             else:
-                conn = sqlite3.connect(self._db_path)
-                conn.execute("DELETE FROM response_cache WHERE key = ?", (cache_key,))
-                conn.commit()
-                conn.close()
+                self._sqlite_delete(cache_key)
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
@@ -210,7 +207,8 @@ class OutputCache:
 
             # Check TTL
             if time.time() - cached_at > self.ttl:
-                self.invalidate(key)
+                # Not invalidate(): get() already holds the non-reentrant lock
+                self._sqlite_delete(key)
                 return None
 
             return CachedResponse(
@@ -220,6 +218,12 @@ class OutputCache:
             )
         except Exception:
             return None
+
+    def _sqlite_delete(self, key: str):
+        conn = sqlite3.connect(self._db_path)
+        conn.execute("DELETE FROM response_cache WHERE key = ?", (key,))
+        conn.commit()
+        conn.close()
 
     def _sqlite_set(self, key: str, response: CachedResponse):
         try:
